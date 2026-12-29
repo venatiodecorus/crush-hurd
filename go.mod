@@ -213,3 +213,15 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
+
+replace (
+	charm.land/bubbletea/v2 => ./third_party/bubbletea
+	github.com/atotto/clipboard => ./third_party/clipboard
+	github.com/charmbracelet/ultraviolet => ./third_party/ultraviolet
+	github.com/charmbracelet/x/term => ./third_party/x-term
+	github.com/charmbracelet/x/termios => ./third_party/x-termios
+	github.com/charmbracelet/x/xpty => ./third_party/xpty
+	github.com/creack/pty => ./third_party/creack-pty
+	github.com/denisbrodbeck/machineid => ./third_party/machineid
+	golang.org/x/sys => ./third_party/x-sys
+)

@@ -1,4 +1,4 @@
-//go:build !solaris && !illumos
+//go:build !solaris && !illumos && !hurd
 
 package notification
 
