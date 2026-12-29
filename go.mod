@@ -223,5 +223,6 @@ replace (
 	github.com/charmbracelet/x/xpty => ./third_party/xpty
 	github.com/creack/pty => ./third_party/creack-pty
 	github.com/denisbrodbeck/machineid => ./third_party/machineid
+	github.com/ncruces/go-sqlite3 => ./third_party/ncruces-sqlite3
 	golang.org/x/sys => ./third_party/x-sys
 )

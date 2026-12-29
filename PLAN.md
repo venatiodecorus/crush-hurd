@@ -1,7 +1,88 @@
 # Plan: Port Charm Crush to hurdkit (GNU/Hurd x86_64)
 
-Status: initial investigation complete, port not started. This document distills the
-findings from a build attempt on 2026-12-29 so the next agent can start directly.
+Status: working Hurd/amd64 port built and verified in the hurdkit VM on 2026-12-29.
+This document distills the initial investigation and records the port progress and
+verification evidence. Remaining work is optional upstreaming/fork follow-up; see
+"Progress log" and "Verification checklist" below.
+
+## Progress log (2026-12-29)
+
+Completed in the `crush-hurd` repository (branch `hurd`, pinned to upstream
+`65d4ec1c91a4551bb5f6038a9c794046c0280191`):
+
+1. **Repo + toolchain** — upstream checkout initialized with `PLAN.md` committed;
+   hurdkit Go port built at `~/dev/irc/hurdkit-go` (Go 1.28-devel);
+   `scripts/build-hurd.sh` builds a static `build/crush-hurd`.
+2. **`x/sys/unix` Hurd/amd64 foundation** — vendored `third_party/x-sys` adds
+   `unix/syscall_hurd_amd64.go`: `Winsize`/`Termios`/`Flock_t`/`Timespec`
+   aliases, Hurd termios/ioctl/fcntl flags, error/signal aliases, and wrappers
+   (`Read`, `Write`, `Flock`, `FcntlInt`, `FcntlFlock`, `Dup2`, `Access`,
+   `Mkfifo`, `Getpagesize`, `Mmap`/`Munmap`/`MmapPtr`/`MunmapPtr`, `Mprotect`,
+   `SetsockoptInt`, `Fsync`, `Kill`, `NsecToTimespec`/`NsecToTimeval`).
+3. **Terminal/PTY stack** — Hurd build tags wired through `x-term`, `x-termios`,
+   `ultraviolet`, `bubbletea/v2`, `xpty`; `creack-pty/pty_hurd.go` opens PTYs
+   with libc `openpty` and uses `syscall.Ioctl`; `clipboard` and `machineid`
+   patched as local modules; native notifications stub updated in Crush.
+4. **Go port `Setctty` fix** — `patches/hurdkit-go/0001-syscall-hurd-setctty.patch`
+   adds child-side `ioctl(fd, TIOCSCTTY)` after fd wiring for
+   `SysProcAttr.Setctty`. Without it, `pty.Start`/`pty.StartWithSize` failed with
+   `fork/exec /bin/sh: input/output error` because Hurd's `posix_spawn`
+   `tcsetpgrp` file action ran in the parent and returned `EIO`.
+5. **SQLite/ncruces runtime fix** — vendored `third_party/ncruces-sqlite3`
+   enables `hurd` in `vfs/` locking and WAL shared-memory build tags. Before this
+   `crush session list` failed with `sqlite3: disk I/O error` on the first
+   PRAGMA because Hurd selected `lock_other.go` (`SupportsFileLocking = false`)
+   and `shm_other.go`.
+6. **VM verification** — see evidence below.
+
+### Verification evidence (hurdkit VM, port 3550)
+
+Host binary:
+
+```text
+build/crush-hurd: ELF 64-bit LSB executable, x86-64, statically linked, ... for GNU/Hurd 0.0.0
+readelf -l: no INTERP; readelf -d: no dynamic section
+go version -m: go1.28-devel_005e1b3a, GOOS=hurd GOARCH=amd64, CGO_ENABLED=1
+```
+
+Guest commands and results:
+
+- `/tmp/crush-hurd --version` -> `crush version v0.0.0-20261229191438-0d1e1c02d7c4+dirty`, exit 0.
+- `/tmp/crush-hurd --help` -> help text, exit 0; `server --help` -> exit 0.
+- `CRUSH_DATA_DIR=/tmp/crushwork/.crush /tmp/crush-hurd session list` ->
+  exit 0; creates/initializes `/tmp/crushwork/.crush/crush.db` (143360 bytes,
+  migrations applied); `session new` exits 0.
+- Shell PTY tests built cross (`go test -c ./internal/shell`, 70 MB Hurd test
+  binary) and run in guest: `TestPlatformInteractiveShell`, `TestSignaledExitCode`,
+  `TestInteractiveSessionCapturesOutput`, `...ExitCode`, `...AcceptsInput`,
+  `...Resize`, `...ShrinkKeepsText`, `...ClosesOnExit` all PASS. Output shows a
+  real `/dev/ttyp0` PTY, correct `stty size`, raw-mode flag changes, and
+  `SIGWINCH`/resize behavior.
+- Direct Hurd smoke binary tests `xpty.NewUnixPty/Resize/Size`, `pty.Open`,
+  `pty.StartWithSize` running `/bin/sh` (output `/dev/ttyp0`, `33 99`),
+  `term.MakeRaw/GetState/Restore`, `termios.SetWinsize`/`GetWinsize` -> all OK.
+- Local HTTPS OpenAI-compatible mock at `https://10.0.2.2:18443/v1` with a
+  self-signed CA (`SSL_CERT_FILE`): `crush run --verbose` streamed
+  `Hello from the mock HTTPS provider!`, exit 0; server log confirms POST
+  `/v1/chat/completions` with model and conversation payload.
+- Full agent tool loop over HTTPS mock: model emitted a `bash` tool call
+  (`echo CRUSH_TOOL_OK; uname -s; cat /tmp/agentwork2/file.txt`), Crush executed
+  it, and the next request contained the tool result
+  `CRUSH_TOOL_OK`, `hurd`, and `AGENT_FILE_CONTENT`; final answer
+  `TOOL_LOOP_DONE`, exit 0.
+- TUI over `ssh -tt` in a local PTY harness (initial 100x30, resized to 120x40,
+  Ctrl+C): Drew Charm provider picker, handled resize redraws, exited via quit
+  confirmation with status 0; log only shows expected clipboard/no-agent
+  warnings.
+- `crush server --host unix:///tmp/crush-net.sock`: `/v1/health` 200; client
+  `CRUSH_CLIENT_SERVER=1 crush --host unix:///tmp/crush-net.sock run -y ...`
+  completed tool loop (`TOOL_LOOP_DONE`), WAL files created; works with
+  SQLite/shared-memory path.
+- `crush server --host tcp://127.0.0.1:18086` with
+  `CRUSH_SERVER_AUTH_TOKEN=supersecrettoken123`: health 200; `/v1/version`
+  401 without token, 200 with Bearer token; client run over TCP with token
+  completed tool loop (`TOOL_LOOP_DONE`), exit 0.
+- Guest HTTP connectivity to host (`curl http://10.0.2.2:18081/`) works.
 
 ## Goal
 
@@ -28,9 +109,10 @@ maintainable and upstreamable; do not block on OpenCode.
 
 ## Current repository state and setup
 
-`~/dev/irc/crush-hurd` currently contains only this `PLAN.md` and is not a git repo.
-
-Recommended setup: make this directory the Crush working tree, preserving `PLAN.md`.
+`~/dev/irc/crush-hurd` is now the Crush working tree on branch `hurd`, with
+upstream pinned to `65d4ec1c91a4551bb5f6038a9c794046c0280191`, `PLAN.md`
+tracked, the Hurd port implemented in commits on this branch, and the build
+binary at `build/crush-hurd` (ignored by git). Setup commands used:
 
 ```sh
 cd ~/dev/irc/crush-hurd
@@ -38,7 +120,6 @@ git init
 git remote add upstream https://github.com/charmbracelet/crush.git
 git fetch --depth 1 upstream 65d4ec1c91a4551bb5f6038a9c794046c0280191
 git checkout -b hurd FETCH_HEAD
-# PLAN.md is untracked and remains in place
 ```
 
 Pin upstream Crush to `65d4ec1c91a4551bb5f6038a9c794046c0280191` (2026-12-29,
@@ -174,6 +255,7 @@ small `PROVENANCE` file. Keep only modules that actually need edits.
 | `github.com/creack/pty` `v1.1.25-0.20260601142114-9246436fffe8` | `ioctl_inner.go` (`!windows && !solaris && !aix`) compiles on Hurd and uses undefined `syscall.SYS_IOCTL`; `pty_unsupported.go` has `open()` returning `ErrUnsupported`. | Exclude `hurd` from `ioctl_inner.go`/`pty_unsupported.go`/other unsupported files as needed and add Hurd implementation. Implement `open()` via Hurd libc `openpty` (`pty.h`) or `posix_openpt`/`grantpt`/`unlockpt`/`ptsname` (`stdlib.h`), plus `ioctlInner`/winsize using libc ioctl or patched `x/sys/unix`. CGO_ENABLED=1 is already required for Hurd, so a small cgo file is viable; static libc is in the prefix. Verify `winsize_unsupported.go`/`ioctl_unsupported.go` tags do not conflict. |
 | `github.com/atotto/clipboard` `v0.1.4` | Used by `charm.land/bubbles/v2` textinput/textarea. `clipboard_unix.go` build tag omits `hurd`, so `readAll`/`writeAll` are undefined. | Add `hurd` to `clipboard_unix.go` (it shells out to xsel/xclip/wl-paste; missing tools return errors at runtime, which text input tolerates). |
 | `github.com/denisbrodbeck/machineid` `v1.0.1` | Only used by Crush `internal/event/identifier.go`; no Hurd filename -> `machineID` undefined. | Prefer fixing in Crush without a module fork: split `identifier.go` so the `machineid` import is in a `!hurd` file and add a Hurd file that skips `machineid.ProtectedID` (falls through to MAC-address hashing/`fallbackId`). Alternatively add a tiny `id_hurd.go` local replacement reading `/etc/machine-id`. |
+| `github.com/ncruces/go-sqlite3` `v0.36.0` | Runtime failure on Hurd: `vfs` build tags omit Hurd, selecting `lock_other.go` (`SupportsFileLocking=false`) and `shm_other.go`, so opening SQLite fails with `sqlite3: disk I/O error`. | Vendored to `third_party/ncruces-sqlite3`; added `hurd` to `vfs` flock/BSD WAL build tags (`lock.go`, `os_bsd.go`, `shm.go`, `shm_bsd.go`, `shm_memlk.go` and negative tags). |
 
 ### Crush-local edits (no dependency copy)
 
@@ -189,8 +271,9 @@ small `PROVENANCE` file. Keep only modules that actually need edits.
   `x/sys` is patched. Do not compile `internal/db` tests that import `modernc.org/sqlite`.
 - `internal/pinentry/platform_other.go` / `owner_other.go` no-op cleanly; `tty_unix.go`
   and `inject_unix.go` are already excluded on Hurd.
-- `internal/peercred` falls back to socket file ownership (`errors.ErrUnsupported` path);
-  ensure `syscall.Stat_t.Uid` works (it does in Go port `ztypes_hurd_amd64.go`).
+- `internal/peercred` returns `errors.ErrUnsupported` on Hurd; the Unix server's
+  `checkPeer` skips peer UID validation in that case (socket directory is
+  owner-only) and `peercred.PID` diagnostics report unsupported.
 - `internal/lock/lock_unix.go` uses `unix.Flock`; `internal/cmd/stderr_other.go` uses
   `unix.FcntlInt`, `unix.Dup2`, `unix.Stderr`; these are dependency `x/sys` work, not
   Crush changes.
@@ -258,23 +341,26 @@ small `PROVENANCE` file. Keep only modules that actually need edits.
    - Test TUI over `ssh -t` (raw mode, input, resize). Test shell tool command execution
      (PTY path), HTTP/TLS/network provider connection (use a harmless local endpoint or
      mock), subprocesses/MCP/LSP if practical.
-6. **Cleanup / upstream**
-   - Keep `third_party` provenance and patch rationale documented; add `scripts/build-hurd.sh`
-     and README run instructions. Decide whether to submit PRs/forks upstream (optional).
-   - Record known degraded features: clipboard unsupported, native notifications
-     disabled, fsnotify/file-watching unsupported, machineid fallback, peercred fallback.
+6. **Cleanup / upstream** (done except optional PRs)
+   - `third_party/PROVENANCE.md`, `HURD.md`, and `scripts/build-hurd.sh` added;
+     `patches/hurdkit-go/0001-syscall-hurd-setctty.patch` records the Go port fix.
+   - Known degraded features documented: clipboard unsupported, native notifications
+     disabled, fsnotify/file-watching unsupported, machineid fallback, peercred
+     unsupported fallback. Submitting patches/PRs upstream remains optional follow-up.
 
 ## Verification checklist
 
-- [ ] `hurdkit/go` built (or reused) with Go >=1.26 bootstrap and `x86_64-gnu-gcc`.
-- [ ] `GOOS=hurd GOARCH=amd64 CGO_ENABLED=1 go build -o build/crush-hurd .` succeeds
-      with all `replace` directives in `go.mod`.
-- [ ] Binary is a static Hurd ELF (no dynamic section) and runs in the guest.
-- [ ] `crush --help` / `crush --version` exit 0 in guest.
-- [ ] SQLite DB opens/initializes in guest (ncruces fallback).
-- [ ] Shell/tool PTY works; interactive terminal raw mode and resize work.
-- [ ] Local server `crush serve` starts and is reachable; provider HTTP/TLS works.
-- [ ] Degraded features documented, not silently broken.
+- [x] `hurdkit/go` built (or reused) with Go >=1.26 bootstrap and `x86_64-gnu-gcc`;
+      `Setctty` patch applied (`patches/hurdkit-go/0001-syscall-hurd-setctty.patch`).
+- [x] `GOOS=hurd GOARCH=amd64 CGO_ENABLED=1 go build -o build/crush-hurd .` succeeds
+      with all `replace` directives in `go.mod` (`./scripts/build-hurd.sh`).
+- [x] Binary is a static Hurd ELF (no dynamic section) and runs in the guest.
+- [x] `crush --help` / `crush --version` exit 0 in guest.
+- [x] SQLite DB opens/initializes in guest (ncruces fallback, WAL shared memory).
+- [x] Shell/tool PTY works; interactive terminal raw mode and resize work.
+- [x] `crush server` (Unix socket and TCP with token) starts and is reachable;
+      provider HTTP/TLS works; agent tool loop works end-to-end.
+- [x] Degraded features documented, not silently broken (see `HURD.md`).
 
 ## Risks / troubleshooting
 

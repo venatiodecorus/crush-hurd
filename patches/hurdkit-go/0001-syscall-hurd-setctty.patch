@@ -1,0 +1,64 @@
+diff --git a/src/syscall/exec_hurd.go b/src/syscall/exec_hurd.go
+index 882b6718..6c649413 100644
+--- a/src/syscall/exec_hurd.go
++++ b/src/syscall/exec_hurd.go
+@@ -67,6 +67,7 @@ type libcSpawnCredRequest struct {
+ 	ngroups     uintptr
+ 	errpipe     uintptr
+ 	noctty      uintptr
++	setctty     uintptr
+ }
+ 
+ // forkExecPipe opens a pipe whose ends are close-on-exec, so a successful
+@@ -126,7 +127,7 @@ func forkAndExecInChild(argv0 *byte, argv, envv []*byte, chroot *byte, dir *byte
+ 	// fd 0 from the controlling terminal (Noctty), or safely wire very
+ 	// wide descriptor tables (see spawnWideFileThreshold); those take
+ 	// the fork+exec helper, whose child performs each step directly.
+-	if chroot != nil || sys.Credential != nil || sys.Noctty || len(attr.Files) > spawnWideFileThreshold {
++	if chroot != nil || sys.Credential != nil || sys.Noctty || sys.Setctty || len(attr.Files) > spawnWideFileThreshold {
+ 		return forkAndExecInChildCred(argv0, argv, envv, chroot, dir, attr, sys, pipe)
+ 	}
+ 
+@@ -258,7 +259,7 @@ func forkAndExecInChildCred(argv0 *byte, argv, envv []*byte, chroot, dir *byte,
+ 		setpgid = 1
+ 	}
+ 	ctty := -1
+-	if sys.Foreground {
++	if sys.Foreground || sys.Setctty {
+ 		ctty = sys.Ctty
+ 	}
+ 
+@@ -281,6 +282,7 @@ func forkAndExecInChildCred(argv0 *byte, argv, envv []*byte, chroot, dir *byte,
+ 		ngroups:     uintptr(ngroups),
+ 		errpipe:     uintptr(pipe),
+ 		noctty:      boolToUintptr(sys.Noctty),
++		setctty:     boolToUintptr(sys.Setctty),
+ 	}
+ 	if cred != nil {
+ 		request.uid = uintptr(cred.Uid)
+diff --git a/src/syscall/hurd/libc_hurd.c b/src/syscall/hurd/libc_hurd.c
+index 3ef9ffed..41a84d6d 100644
+--- a/src/syscall/hurd/libc_hurd.c
++++ b/src/syscall/hurd/libc_hurd.c
+@@ -1334,6 +1334,7 @@ struct go_hurd_spawn_cred_request {
+ 	unsigned long ngroups;
+ 	int errpipe;
+ 	unsigned long noctty;
++	unsigned long setctty;
+ };
+ 
+ static void go_hurd_cred_childerror(int pipefd, long err) {
+@@ -1468,6 +1469,13 @@ static void go_hurd_spawn_cred_child(struct go_hurd_spawn_cred_request *r,
+ 	for (i = n; i < 3; i++)
+ 		close(i);
+ 
++	if (r->setctty) {
++		if (ioctl((int) r->ctty, TIOCSCTTY, 0) < 0) {
++			err = errno;
++			goto childerror;
++		}
++	}
++
+ 	execve(r->path, r->argv, r->envp);
+ 	err = errno;
+ 

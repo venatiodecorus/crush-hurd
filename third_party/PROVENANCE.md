@@ -14,3 +14,4 @@ with minimal Hurd/amd64 build-tag and platform support additions.
 | `creack-pty` | `github.com/creack/pty` | `v1.1.25-0.20260601142114-9246436fffe8` | `pty_hurd.go`: open PTY via libc `openpty` and ioctl via Hurd syscall |
 | `clipboard` | `github.com/atotto/clipboard` | `v0.1.4` | Enable `hurd` in Unix clipboard command implementation |
 | `machineid` | `github.com/denisbrodbeck/machineid` | `v1.0.1` | `id_hurd.go`: read `/etc/machine-id` (missing `go.mod` restored) |
+| `ncruces-sqlite3` | `github.com/ncruces/go-sqlite3` | `v0.36.0` | Enable `hurd` in `vfs/` file locking and WAL shared-memory build tags (uses flock/BSD path) |
