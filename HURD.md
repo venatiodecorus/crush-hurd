@@ -70,6 +70,14 @@ version of each. Nothing modifies the Go module cache.
 - `third_party/machineid`: read `/etc/machine-id` on Hurd.
 - Crush-local build-tag edits: native OS notifications disabled on Hurd
   (`internal/ui/notification`).
+- Crush-local `internal/fsext/create.go` Hurd fallback: Hurd's `O_NOFOLLOW`
+  implies `O_NOTRANS`, so `os.Root` directory handles opened from `/` bypass
+  translator mount points such as Hurdbox's 9pfs workspace and writes land in
+  the underlying directory. `createNoFollowHurd` checks `ResolvePath`, opens
+  the parent by absolute path (which crosses the translator), and uses the
+  shared no-follow `openChildFile`; see the `shortcut:` comment for the
+  parent-component swap window. The underlying Hurd Go `os.Root`/`O_NOFOLLOW`
+  mount-point behavior remains an upstream caveat.
 - Go port: `patches/hurdkit-go/0001-syscall-hurd-setctty.patch` routes
   `SysProcAttr.Setctty` through the fork+exec helper and calls
   `ioctl(fd, TIOCSCTTY)` after fd setup (needed for shell/terminal PTYs).

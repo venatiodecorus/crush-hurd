@@ -84,6 +84,40 @@ Guest commands and results:
   completed tool loop (`TOOL_LOOP_DONE`), exit 0.
 - Guest HTTP connectivity to host (`curl http://10.0.2.2:18081/`) works.
 
+### Post-port follow-up: Hurdbox 9pfs file tools (issue #49)
+
+- **Symptom:** Crush's `write`/`edit`/`edit_batch` tools reported success under
+  `hurdbox crush` but the host 9pfs workspace did not change; `bash` worked.
+- **Root cause:** `internal/fsext.CreateNoFollow` walks from
+  `os.OpenRoot("/")` using `os.Root`/`openat`. Go passes `O_NOFOLLOW` for each
+  component; on Hurd glibc that adds `O_NOTRANS`, so the final component at the
+  workspace mount point returns the underlying directory node instead of the
+  9pfs translator port (root-owned translators pass the nofollow check, but
+  the handle is the untranslated node). Relative opens then stay underneath and
+  bypass the host 9p server; absolute opens and shell redirection cross the
+  translator normally.
+- **Fix:** `internal/fsext/create.go` has a Hurd-only `createNoFollowHurd`
+  fallback that rechecks `ResolvePath`, creates/opens the parent directory by
+  absolute path (crossing the translator), verifies the handle with `sameDir`,
+  and uses the shared `openChildFile` no-follow final open. Documented
+  `shortcut:` covers the unpinned parent-component swap window; Linux behavior
+  is unchanged. Underlying Hurd Go `os.Root`/`O_NOFOLLOW` semantics remain a
+  caveat for other users of `os.Root` across translator mounts.
+- **Verification (2026-12-29):**
+  - `bash ~/dev/irc/hurdbox/tests/test-agent-request.sh` with the temporary
+    `if agent == "crush":` bash workaround removed from
+    `tests/fake_provider.py`: `pi: ... OK`, `crush: request/response +
+    workspace edit + outside-file isolation OK`, `AGENT_REQUEST_TEST_OK`.
+  - Temporary Hurdbox harness driving Crush's `edit` (after `view`) then
+    `edit` with `edits` batch through the same provider/proxy: both persisted
+    to host `host-file` (`edited-by-crush` then `edited-by-batch`) and the
+    outside sentinel stayed unreadable; `AGENT_REQUEST_TEST_OK`.
+  - Linux: `go test ./internal/fsext` and `go test ./internal/agent/tools`
+    pass. Cross-built Hurd test binaries for both packages succeed; Hurd VM
+    `internal/fsext.test -test.v` passes (permission tests skip as root).
+  - Hurdbox `docs/ancillary-issues.md` #49 marked resolved and the Python
+    `shlex` workaround removed.
+
 ## Goal
 
 Build a native static `hurd/amd64` `crush` binary with the hurdkit Go port and run it in
@@ -379,5 +413,11 @@ small `PROVENANCE` file. Keep only modules that actually need edits.
   shipped binary. Test with focused build + VM smoke first.
 - **PTY/termios correctness is the main runtime risk:** termios struct layout and ioctl
   numbers must match Hurd, not Linux; verify with `stty` inside the guest.
+- **Hurd `O_NOFOLLOW` skips translator mounts:** Go's `os.Root` uses
+  `O_NOFOLLOW` per component; Hurd glibc maps that to `O_NOTRANS` and can
+  return the underlying node for a root-owned mount point. Crush's
+  `fsext.CreateNoFollow` has a Hurd fallback (see above); other code using
+  `os.Root` across 9pfs/translator mounts needs the same care until the Hurd Go
+  port changes `os.Root`/`O_NOFOLLOW` handling.
 - **Degraded features by design on Hurd first pass:** clipboard, native notifications,
   fsnotify watchers, modernc SQLite (ncruces used instead), pinentry terminal injection.

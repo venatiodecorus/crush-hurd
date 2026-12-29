@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 )
@@ -61,6 +62,9 @@ func createNoFollow(physical string, perm os.FileMode) (*os.File, error) {
 	if !filepath.IsAbs(physical) {
 		return nil, fmt.Errorf("%s: path is not absolute", physical)
 	}
+	if runtime.GOOS == "hurd" {
+		return createNoFollowHurd(physical, perm)
+	}
 	vol := filepath.VolumeName(physical)
 	parts := strings.FieldsFunc(physical[len(vol):], func(r rune) bool {
 		return r == '/' || r == filepath.Separator
@@ -92,6 +96,57 @@ func createNoFollow(physical string, perm os.FileMode) (*os.File, error) {
 	}
 	defer dir.Close()
 	return openChildFile(dir, parts[len(parts)-1], perm)
+}
+
+// createNoFollowHurd opens the parent by absolute path rather than walking
+// from / with reachable directory handles. Hurd's O_NOFOLLOW (which os.Root
+// uses for every openat) implies O_NOTRANS on the final component, so opening
+// a mount point like a 9pfs workspace by directory handle yields the
+// underlying directory and writes bypass the translator. An absolute open
+// follows the translator, after which the final component still uses the
+// shared no-follow openChildFile check.
+//
+// shortcut: parent components are checked by path and opened by absolute
+// path, not pinned by directory handles, so a symlink swap between the
+// ResolvePath recheck and OpenRoot is a narrow race; upgrade if the Hurd Go
+// port fixes os.Root/O_NOFOLLOW mount-point semantics.
+func createNoFollowHurd(physical string, perm os.FileMode) (*os.File, error) {
+	resolved, err := ResolvePath(physical)
+	if err != nil || resolved != physical {
+		if err == nil {
+			err = fmt.Errorf("%s: %w", physical, ErrPathChanged)
+		}
+		return nil, err
+	}
+	dirPath := filepath.Dir(physical)
+	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+		return nil, err
+	}
+	// Recheck after creating parents and verify the handle is the directory
+	// the path currently resolves to.
+	resolved, err = ResolvePath(physical)
+	if err != nil || resolved != physical {
+		if err == nil {
+			err = fmt.Errorf("%s: %w", physical, ErrPathChanged)
+		}
+		return nil, err
+	}
+	dir, err := os.OpenRoot(dirPath)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	entry, err := os.Lstat(dirPath)
+	if err != nil {
+		return nil, err
+	}
+	if entry.Mode().Type() != os.ModeDir {
+		return nil, fmt.Errorf("%s: %w", dirPath, ErrPathChanged)
+	}
+	if err := sameDir(dir, entry, dirPath); err != nil {
+		return nil, err
+	}
+	return openChildFile(dir, filepath.Base(physical), perm)
 }
 
 // openChildDir opens the directory name inside parent, creating it if it is
